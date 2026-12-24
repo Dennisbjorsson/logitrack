@@ -1,0 +1,217 @@
+name: logitrack
+
+x-jwt: &jwt
+  LOGITRACK_JWT_ISSUER: http://auth-service:8081
+  LOGITRACK_JWT_AUDIENCE: logitrack-api
+
+x-resource-server: &resource-server
+  <<: *jwt
+  LOGITRACK_JWT_JWK_SET_URI: http://auth-service:8081/.well-known/jwks.json
+
+x-healthcheck: &healthcheck
+  interval: 15s
+  timeout: 10s
+  retries: 10
+  start_period: 40s
+
+services:
+  auth-service:
+    build: ./auth-service
+    ports: ["127.0.0.1:8081:8081"]
+    environment:
+      <<: *jwt
+      LOGITRACK_USER_SERVICE_URL: http://user-service:8082
+      LOGITRACK_AUTH_INTERNAL_TOKEN: ${LOGITRACK_AUTH_INTERNAL_TOKEN:?Preencha o token interno de autenticacao}
+      LOGITRACK_JWT_KEY_DIR: /var/lib/logitrack/jwt-keys
+    volumes:
+      - jwt-keys:/var/lib/logitrack/jwt-keys
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "-T", "5", "http://127.0.0.1:8081/actuator/health"]
+
+  user-service:
+    build: ./user-service
+    ports: ["127.0.0.1:8082:8082"]
+    environment:
+      <<: *resource-server
+      LOGITRACK_DB_URL: jdbc:mysql://mysql:3306/logitrack_users
+      LOGITRACK_DB_USERNAME: logitrack_users_app
+      LOGITRACK_DB_PASSWORD: ${MYSQL_USERS_PASSWORD:?Preencha a senha do banco de usuarios}
+      LOGITRACK_DB_DDL_AUTO: update
+      LOGITRACK_AUTH_INTERNAL_TOKEN: ${LOGITRACK_AUTH_INTERNAL_TOKEN:?Preencha o token interno de autenticacao}
+      LOGITRACK_DELIVERY_INTERNAL_TOKEN: ${LOGITRACK_DELIVERY_INTERNAL_TOKEN:?Preencha o token interno de entrega}
+      LOGITRACK_ADMIN_NAME: ${LOGITRACK_ADMIN_NAME:-}
+      LOGITRACK_ADMIN_EMAIL: ${LOGITRACK_ADMIN_EMAIL:-}
+      LOGITRACK_ADMIN_PASSWORD: ${LOGITRACK_ADMIN_PASSWORD:-}
+    depends_on:
+      mysql: {condition: service_healthy}
+      auth-service: {condition: service_healthy}
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "-T", "5", "http://127.0.0.1:8082/actuator/health"]
+
+  order-service:
+    build: ./order-service
+    ports: ["127.0.0.1:8083:8083"]
+    environment:
+      <<: *resource-server
+      LOGITRACK_DB_URL: jdbc:mysql://mysql:3306/logitrack_pedidos
+      LOGITRACK_DB_USERNAME: logitrack_orders_app
+      LOGITRACK_DB_PASSWORD: ${MYSQL_ORDERS_PASSWORD:?Preencha a senha do banco de pedidos}
+      LOGITRACK_DB_DDL_AUTO: update
+      LOGITRACK_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    depends_on:
+      mysql: {condition: service_healthy}
+      kafka-init: {condition: service_completed_successfully}
+      auth-service: {condition: service_healthy}
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "-T", "5", "http://127.0.0.1:8083/actuator/health"]
+
+  delivery-service:
+    build: ./delivery-service
+    ports: ["127.0.0.1:8084:8084"]
+    environment:
+      <<: *resource-server
+      LOGITRACK_DB_URL: jdbc:mysql://mysql:3306/servico_entregas
+      LOGITRACK_DB_USERNAME: logitrack_deliveries_app
+      LOGITRACK_DB_PASSWORD: ${MYSQL_DELIVERIES_PASSWORD:?Preencha a senha do banco de entregas}
+      LOGITRACK_DB_DDL_AUTO: update
+      LOGITRACK_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      LOGITRACK_USER_SERVICE_URL: http://user-service:8082
+      LOGITRACK_DELIVERY_INTERNAL_TOKEN: ${LOGITRACK_DELIVERY_INTERNAL_TOKEN:?Preencha o token interno de entrega}
+      LOGITRACK_AWS_SQS_ENDPOINT: http://localstack:4566
+      LOGITRACK_AWS_REGION: us-east-1
+      LOGITRACK_SQS_QUEUE_URL: http://localstack:4566/000000000000/delivery-notifications
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+    depends_on:
+      mysql: {condition: service_healthy}
+      kafka-init: {condition: service_completed_successfully}
+      localstack: {condition: service_healthy}
+      user-service: {condition: service_healthy}
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "-T", "5", "http://127.0.0.1:8084/actuator/health"]
+
+  tracking-service:
+    build: ./tracking-service
+    ports: ["127.0.0.1:8085:8085"]
+    environment:
+      <<: *resource-server
+      LOGITRACK_MONGODB_URI: mongodb://logitrack_tracking_app:${MONGO_TRACKING_PASSWORD:?Preencha a senha do banco de rastreamento}@mongodb:27017/logitrack_tracking?authSource=logitrack_tracking
+      LOGITRACK_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    depends_on:
+      mongodb: {condition: service_healthy}
+      kafka-init: {condition: service_completed_successfully}
+      auth-service: {condition: service_healthy}
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "-T", "5", "http://127.0.0.1:8085/actuator/health"]
+
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_HOST: localhost
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Preencha a senha administrativa do MySQL}
+      MYSQL_USERS_PASSWORD: ${MYSQL_USERS_PASSWORD:?Preencha a senha do banco de usuarios}
+      MYSQL_ORDERS_PASSWORD: ${MYSQL_ORDERS_PASSWORD:?Preencha a senha do banco de pedidos}
+      MYSQL_DELIVERIES_PASSWORD: ${MYSQL_DELIVERIES_PASSWORD:?Preencha a senha do banco de entregas}
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./docker/mysql/init-databases.sh:/docker-entrypoint-initdb.d/10-logitrack.sh:ro
+    healthcheck:
+      <<: *healthcheck
+      test:
+        - CMD-SHELL
+        - >-
+          MYSQL_PWD="$$MYSQL_USERS_PASSWORD" mysql -h 127.0.0.1 -u logitrack_users_app logitrack_users -e 'SELECT 1' &&
+          MYSQL_PWD="$$MYSQL_ORDERS_PASSWORD" mysql -h 127.0.0.1 -u logitrack_orders_app logitrack_pedidos -e 'SELECT 1' &&
+          MYSQL_PWD="$$MYSQL_DELIVERIES_PASSWORD" mysql -h 127.0.0.1 -u logitrack_deliveries_app servico_entregas -e 'SELECT 1'
+
+  mongodb:
+    image: mongo:8.0
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: logitrack_mongo_admin
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?Preencha a senha administrativa do MongoDB}
+      MONGO_TRACKING_PASSWORD: ${MONGO_TRACKING_PASSWORD:?Preencha a senha do banco de rastreamento}
+    volumes:
+      - mongo-data:/data/db
+      - ./docker/mongodb/init-tracking.js:/docker-entrypoint-initdb.d/10-logitrack.js:ro
+    healthcheck:
+      <<: *healthcheck
+      test:
+        - CMD-SHELL
+        - >-
+          mongosh 'mongodb://mongodb:27017/logitrack_tracking?serverSelectionTimeoutMS=3000'
+          --username logitrack_tracking_app --password "$$MONGO_TRACKING_PASSWORD"
+          --authenticationDatabase logitrack_tracking --quiet
+          --eval 'quit(db.runCommand({ping: 1}).ok === 1 ? 0 : 1)' >/dev/null 2>&1
+
+  kafka:
+    image: apache/kafka:4.1.2
+    environment:
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_DEFAULT_REPLICATION_FACTOR: "1"
+      KAFKA_MIN_INSYNC_REPLICAS: "1"
+      KAFKA_NUM_PARTITIONS: "1"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_RETENTION_HOURS: "24"
+      KAFKA_LOG_RETENTION_BYTES: "67108864"
+      KAFKA_LOG_SEGMENT_BYTES: "16777216"
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka:9092", "--list"]
+
+  kafka-init:
+    image: apache/kafka:4.1.2
+    entrypoint: ["/bin/sh", "/logitrack/init-topics.sh"]
+    volumes:
+      - ./docker/kafka/init-topics.sh:/logitrack/init-topics.sh:ro
+    depends_on:
+      kafka: {condition: service_healthy}
+
+  localstack:
+    image: localstack/localstack:4.14.0
+    environment:
+      SERVICES: sqs
+      LOCALSTACK_HOST: localstack:4566
+      SQS_ENDPOINT_STRATEGY: "off"
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+    volumes:
+      - ./docker/localstack/init-sqs.py:/etc/localstack/init/ready.d/10-init-sqs.py:ro
+    healthcheck:
+      <<: *healthcheck
+      test:
+        - CMD-SHELL
+        - >-
+          awslocal --endpoint-url=http://localstack:4566 --region us-east-1 sqs get-queue-attributes
+          --queue-url http://localstack:4566/000000000000/delivery-notifications
+          --attribute-names QueueArn >/dev/null
+
+networks:
+  default:
+    driver: bridge
+
+volumes:
+  jwt-keys:
+  mysql-data:
+  mongo-data:
+  kafka-data:

@@ -1,0 +1,19 @@
+x-maven-ca: &maven-ca
+  secrets:
+    - maven_ca
+
+services:
+  auth-service:
+    build: *maven-ca
+  user-service:
+    build: *maven-ca
+  order-service:
+    build: *maven-ca
+  delivery-service:
+    build: *maven-ca
+  tracking-service:
+    build: *maven-ca
+
+secrets:
+  maven_ca:
+    file: ./secrets/maven-ca.crt
